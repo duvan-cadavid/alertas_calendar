@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import QSystemTrayIcon, QMenu, QApplication, QMessageBox
 
 from api.client import Appointment, GoujanaClient
 from config.settings import Config
-from core.downloader import InstallerDownloader, launch_installer
+from core.downloader import InstallerDownloader, launch_installer, restart_app_linux
 from core.scheduler import EventScheduler
 from core.updater import UpdateChecker
 from core.version import __version__
@@ -316,8 +316,24 @@ class TrayApp:
             return
         self._update_checker = UpdateChecker()
         self._update_checker.update_available.connect(self._on_update_available)
+        self._update_checker.git_updated.connect(self._on_git_updated)
         self._update_checker.check_failed.connect(self._on_update_check_failed)
         self._update_checker.start()
+
+    def _on_git_updated(self, version: str) -> None:
+        # Linux: git pull ya trajo commits nuevos (ver core/updater.py) —
+        # se avisa y se reinicia solo, no hay instalador que abrir.
+        self._tray.showMessage(
+            f"Actualizado a v{version}",
+            "Reiniciando la app para aplicar los cambios…",
+            QSystemTrayIcon.MessageIcon.Information,
+            5_000,
+        )
+        QTimer.singleShot(2_000, self._restart_after_git_update)
+
+    def _restart_after_git_update(self) -> None:
+        restart_app_linux()
+        self._app.quit()
 
     def _on_update_check_failed(self, msg: str) -> None:
         # Verificación automática en segundo plano (cada 6h + una a los 15s

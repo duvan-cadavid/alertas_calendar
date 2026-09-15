@@ -41,3 +41,12 @@ def launch_installer(path: str) -> None:
         subprocess.Popen([path])
     else:
         subprocess.Popen(['xdg-open', path])
+
+
+def restart_app_linux() -> None:
+    """Relanza la app vía iniciar.sh (mismo entrypoint que el .desktop/autostart)
+    y deja el proceso actual como responsable de cerrarse — usado tras un
+    `git pull` exitoso en core/updater.py, donde el binario en disco ya
+    cambió y solo un proceso nuevo lo recoge."""
+    repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    subprocess.Popen(['bash', os.path.join(repo_dir, 'iniciar.sh')])

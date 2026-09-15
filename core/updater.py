@@ -1,3 +1,5 @@
+import os
+import subprocess
 import sys
 
 import requests
@@ -6,6 +8,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from core.version import __version__
 
 _API_URL = "https://api.github.com/repos/duvan-cadavid/alertas_calendar/releases/latest"
+_REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _parse(v: str) -> tuple:
@@ -15,19 +18,34 @@ def _parse(v: str) -> tuple:
         return (0,)
 
 
+def _read_version() -> str:
+    """Lee core/version.py del disco en vez de usar el __version__ ya
+    importado: tras un `git pull` ese archivo puede haber cambiado y el
+    módulo en memoria sigue con el valor viejo hasta que la app reinicie."""
+    try:
+        with open(os.path.join(_REPO_DIR, 'core', 'version.py'), encoding='utf-8') as f:
+            for line in f:
+                if line.startswith('__version__'):
+                    return line.split('=', 1)[1].strip().strip('"\'')
+    except OSError:
+        pass
+    return __version__
+
+
 class UpdateChecker(QThread):
-    update_available = pyqtSignal(str, str)  # latest_version, html_url
+    update_available = pyqtSignal(str, str)  # latest_version, html_url (Windows: instalador .exe)
+    git_updated       = pyqtSignal(str)       # Linux: `git pull` trajo commits nuevos, version — hay que reiniciar
     check_done       = pyqtSignal()          # emitido siempre al terminar
     check_failed     = pyqtSignal(str)       # la verificación no se pudo completar (no es "no hay actualización")
 
     def run(self) -> None:
-        # GitHub Releases only ships a Windows .exe. On Linux there is
-        # nothing to auto-install — the app is updated via `git pull` (see
-        # install.sh) — so this used to download the .exe anyway, fail to
-        # open it with `xdg-open`, and then still self-quit 2s later
-        # (tray.py/dashboard_window.py _on_download_done), leaving the user
-        # with a window that opens and silently vanishes. Skip entirely.
+        # GitHub Releases only ships a Windows .exe. On Linux the app is
+        # updated with `git pull` on its own checkout (see install.sh) — this
+        # used to skip entirely and leave the "Actualizar" button doing
+        # nothing at all. Now it runs the pull itself and reports back
+        # whether new commits landed, instead of silently no-op'ing.
         if sys.platform != 'win32':
+            self._run_git_pull()
             self.check_done.emit()
             return
         try:
@@ -62,3 +80,33 @@ class UpdateChecker(QThread):
             self.check_failed.emit(f'No se pudo verificar actualizaciones: {e}')
         finally:
             self.check_done.emit()
+
+    def _run_git_pull(self) -> None:
+        if not os.path.isdir(os.path.join(_REPO_DIR, '.git')):
+            self.check_failed.emit('No se encontró el repositorio git de la app.')
+            return
+        try:
+            before = subprocess.run(
+                ['git', '-C', _REPO_DIR, 'rev-parse', 'HEAD'],
+                capture_output=True, text=True, timeout=15,
+            ).stdout.strip()
+            pull = subprocess.run(
+                ['git', '-C', _REPO_DIR, 'pull', '--ff-only'],
+                capture_output=True, text=True, timeout=60,
+            )
+            if pull.returncode != 0:
+                # Lo más probable: cambios locales sin commitear que chocan
+                # con lo que trae el pull, o sin red. No se intenta resolver
+                # solo — se avisa con el stderr de git tal cual.
+                self.check_failed.emit(f'git pull falló: {(pull.stderr or pull.stdout).strip()[:200]}')
+                return
+            after = subprocess.run(
+                ['git', '-C', _REPO_DIR, 'rev-parse', 'HEAD'],
+                capture_output=True, text=True, timeout=15,
+            ).stdout.strip()
+            if after and after != before:
+                self.git_updated.emit(_read_version())
+        except subprocess.TimeoutExpired:
+            self.check_failed.emit('git pull no respondió a tiempo (¿sin red?).')
+        except Exception as e:
+            self.check_failed.emit(f'No se pudo actualizar por git: {e}')

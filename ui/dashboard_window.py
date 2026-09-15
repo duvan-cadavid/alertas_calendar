@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import (
 from api.client import Appointment, GoujanaClient
 from config.settings import Config
 from core.meeting_links import extract_meeting_url
-from core.downloader import InstallerDownloader, launch_installer
+from core.downloader import InstallerDownloader, launch_installer, restart_app_linux
 from core.updater import UpdateChecker
 from core.version import __version__
 
@@ -268,6 +268,7 @@ class DashboardWindow(QWidget):
         self._downloader: InstallerDownloader | None = None
         self._update_url: str = ""
         self._check_failed_msg: str = ""
+        self._git_updating: bool = False
         self._update_btn: QPushButton | None = None
         # IDs confirmed in this session — applied on every grid rebuild so a
         # slow server propagation or a 60-s refresh doesn't revert the button.
@@ -394,9 +395,23 @@ class DashboardWindow(QWidget):
         self._check_failed_msg = ''
         self._update_checker = UpdateChecker()
         self._update_checker.update_available.connect(self._on_update_found)
+        self._update_checker.git_updated.connect(self._on_git_updated)
         self._update_checker.check_failed.connect(self._on_check_failed)
         self._update_checker.check_done.connect(self._on_check_done)
         self._update_checker.start()
+
+    def _on_git_updated(self, version: str) -> None:
+        # Linux: el propio UpdateChecker ya corrió `git pull` y trajo
+        # commits nuevos — no hay instalador que lanzar, solo hace falta
+        # reiniciar el proceso para que tome el código actualizado.
+        self._git_updating = True
+        self._subtitle.setText(f'✓  Actualizado a v{version} — reiniciando…')
+        self._update_btn.setEnabled(False)
+        QTimer.singleShot(1_500, self._restart_after_git_update)
+
+    def _restart_after_git_update(self) -> None:
+        restart_app_linux()
+        QApplication.instance().quit()
 
     def _on_update_found(self, version: str, url: str) -> None:
         self._update_url = url
@@ -413,7 +428,7 @@ class DashboardWindow(QWidget):
         self._check_failed_msg = msg
 
     def _on_check_done(self) -> None:
-        if self._update_url:
+        if self._update_url or self._git_updating:
             return
         if self._check_failed_msg:
             self._subtitle.setText(f'⚠  {self._check_failed_msg[:80]}')
