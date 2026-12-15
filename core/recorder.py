@@ -474,6 +474,18 @@ class _SegmentThread(QThread):
             if self._mic:
                 threading.Thread(target=self._watch_mute, daemon=True).start()
 
+            # stop() may have run before Popen returned (self._proc was None then),
+            # so its 'q' went nowhere and FFmpeg would record forever.
+            if self._stopping:
+                _log.warning('stop() arrived before FFmpeg was spawned; sending q now')
+                try:
+                    with self._stdin_lock:
+                        self._proc.stdin.write(b'q')
+                        self._proc.stdin.flush()
+                        self._proc.stdin.close()
+                except Exception:
+                    pass
+
             self._proc.wait()           # blocks until FFmpeg exits
             reader.join(timeout=3)
             stderr_bytes = b''.join(buf)
@@ -494,6 +506,12 @@ class _SegmentThread(QThread):
             elif not file_ok:
                 self.error.emit('FFmpeg no pudo iniciar la grabación:\n\n'
                                 + _ffmpeg_error(stderr_text))
+            else:
+                # FFmpeg died on its own (not stopped by us, rc not 0/255). No
+                # signal used to be emitted, leaving the recorder state stuck.
+                _log.error('FFmpeg exited unexpectedly (rc=%s) without a stop request', rc)
+                self.error.emit('FFmpeg terminó inesperadamente durante la grabación '
+                                f'(código {rc}).')
         except FileNotFoundError:
             _log.error('ffmpeg not found: %s', self._cmd[0])
             self.error.emit(
@@ -611,6 +629,7 @@ class ScreenRecorder(QObject):
         self._out: str = ''
         self._tmp: Optional[tempfile.TemporaryDirectory] = None
         self._seg_idx = 0
+        self._finishing = False
         self._state = 'idle'   # idle | recording | pausing | paused | stopping
 
     @property
@@ -630,6 +649,7 @@ class ScreenRecorder(QObject):
         self._tmp = tempfile.TemporaryDirectory()
         self._segments = []
         self._seg_idx = 0
+        self._finishing = False
         self._state = 'recording'
         self._launch_segment()
         self.recording_started.emit()
@@ -651,7 +671,13 @@ class ScreenRecorder(QObject):
     def stop(self):
         if self._state == 'idle':
             return
-        if self._state in ('recording', 'pausing'):
+        if self._state == 'pausing':
+            # pause() already asked the segment to stop, so its done/error signal
+            # is guaranteed to arrive (possibly still queued although the thread
+            # is no longer running). _on_segment_done() finishes in 'stopping';
+            # finishing here would concat without that last segment.
+            self._state = 'stopping'
+        elif self._state == 'recording':
             self._state = 'stopping'
             if self._seg_thread and self._seg_thread.isRunning():
                 self._seg_thread.stop()
@@ -672,7 +698,7 @@ class ScreenRecorder(QObject):
         self._seg_thread = _SegmentThread(self._build_cmd(path, muted), path, self,
                                           mic=self._mic, muted=muted)
         self._seg_thread.done.connect(self._on_segment_done)
-        self._seg_thread.error.connect(self.error)
+        self._seg_thread.error.connect(self._on_segment_error)
         self._seg_thread.start()
 
     def _on_segment_done(self, path: str):
@@ -684,11 +710,38 @@ class ScreenRecorder(QObject):
         elif s == 'stopping':
             self._finish()
 
+    def _on_segment_error(self, msg: str):
+        """A segment failed: never leave the recorder stuck in recording/stopping.
+
+        Earlier segments (after a pause/resume) are kept and finalized so the
+        meeting is not lost; otherwise the state returns to idle.
+        """
+        _log.error('Segment error in state=%s (segments so far=%d): %s',
+                   self._state, len(self._segments), msg)
+        if self._state == 'idle' or self._finishing:
+            return
+        if self._segments:
+            self._state = 'stopping'
+            self._finish()
+            return
+        self._state = 'idle'
+        if self._tmp is not None:
+            try:
+                self._tmp.cleanup()
+            except Exception:
+                pass
+            self._tmp = None
+        self.error.emit(msg)
+
     def _finish(self):
+        if self._finishing:
+            _log.warning('_finish() called twice; ignoring the second call')
+            return
         if not self._segments:
             self.error.emit('No se grabó ningún segmento.')
             self._state = 'idle'
             return
+        self._finishing = True
         tmp = self._tmp
         self._tmp = None
         self._concat_thread = _ConcatThread(self._segments, self._out, tmp, self)
@@ -697,10 +750,12 @@ class ScreenRecorder(QObject):
         self._concat_thread.start()
 
     def _on_concat_done(self, path: str):
+        self._finishing = False
         self._state = 'idle'
         self.finished.emit(path)
 
     def _on_concat_error(self, msg: str):
+        self._finishing = False
         self._state = 'idle'
         self.error.emit(msg)
 

@@ -904,6 +904,9 @@ class RecorderWindow(QWidget):
             self._border.close()
             self._border = None
         self._set_status('✓ Grabación guardada. Transcribiendo…', '#4ade80')
+        # The window is hidden while recording; show it so the user sees that the
+        # minutes are being generated instead of an apparently dead app.
+        self.show()
         self._start_transcription(path)
 
     def _on_rec_error(self, msg: str):
@@ -941,8 +944,11 @@ class RecorderWindow(QWidget):
             self._recorder.resume()
 
     def _on_indicator_stop(self):
+        if self._recorder.state not in ('recording', 'pausing', 'paused'):
+            return   # already stopping (double click) or idle
         if self._indicator:
             self._indicator._clock.stop()
+            self._indicator.set_stopping()
         self._recorder.stop()
 
     # ── Transcription & Summary ───────────────────────────────────
