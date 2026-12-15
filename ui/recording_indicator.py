@@ -331,11 +331,11 @@ class RecordingIndicator(QWidget):
         self._btn_pause.clicked.connect(self._on_pause)
         row.addWidget(self._btn_pause)
 
-        btn_stop = QPushButton('⏹')
-        btn_stop.setObjectName('btn_stop')
-        btn_stop.setFixedWidth(32)
-        btn_stop.clicked.connect(self.stop_clicked)
-        row.addWidget(btn_stop)
+        self._btn_stop = QPushButton('⏹')
+        self._btn_stop.setObjectName('btn_stop')
+        self._btn_stop.setFixedWidth(32)
+        self._btn_stop.clicked.connect(self.stop_clicked)
+        row.addWidget(self._btn_stop)
 
         root.addLayout(row)
 
@@ -456,6 +456,13 @@ class RecordingIndicator(QWidget):
             self._dot.setText('● GRABANDO')
             self._dot.setStyleSheet('color: #f38ba8; font-size: 13px; font-weight: bold;')
             self._btn_pause.setText('⏸')
+
+    def set_stopping(self):
+        """Show that the recording is being finalized (non-blocking stop)."""
+        self._dot.setText('⏳ FINALIZANDO…')
+        self._dot.setStyleSheet('color: #fb923c; font-size: 13px; font-weight: bold;')
+        self._btn_pause.setEnabled(False)
+        self._btn_stop.setEnabled(False)
 
     # ── Cleanup ───────────────────────────────────────────────────
 
