@@ -191,6 +191,9 @@ class SummarizerThread(QThread):
                 'Reinicia la aplicación para instalar las dependencias automáticamente.'
             )
         except Exception as e:
+            import logging
+            logging.getLogger('recorder').error(
+                'Summary: failed (%s): %s', type(e).__name__, e, exc_info=True)
             self.error.emit(self._friendly_error(e))
 
     def _complete(self, client, prompt: str, max_tokens: int = 1500) -> str:

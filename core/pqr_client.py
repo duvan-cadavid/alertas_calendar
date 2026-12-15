@@ -22,9 +22,12 @@ de producción vía su API v1:
   de ``content_type_app_label``/``content_type_model`` para no tener que
   conocer el pk interno del ContentType.
 """
+import logging
 import os
 
 import requests
+
+_log = logging.getLogger('recorder')
 
 
 COMPANY = 56529          # GOUJANA SOFTWARE ERP SAS (tenant 6155). Nunca 10852.
@@ -43,6 +46,16 @@ BUG_REPORT_CUSTOMER = 79442
 
 _PQR_ENDPOINT = '/api/v1/crm_s/requestscomplaints/'
 _COMMENT_ENDPOINT = '/api/v1/django_comments/comment/'
+
+
+def _raise_for_status(resp: requests.Response, what: str) -> None:
+    """Like ``raise_for_status`` but keeps the HTTP status and the start of the
+    body in the message (and in recorder.log), so a failed PQR is diagnosable."""
+    if resp.ok:
+        return
+    body = (resp.text or '')[:300].replace('\n', ' ')
+    _log.error('PQR: %s failed: HTTP %s %s', what, resp.status_code, body)
+    raise requests.HTTPError(f'{what}: HTTP {resp.status_code} {body}', response=resp)
 
 
 class PQRClient:
@@ -90,7 +103,7 @@ class PQRClient:
             payload['causing_by'] = causing_by
         url = f'{self.server_url}{_PQR_ENDPOINT}?_company={COMPANY}'  # gotcha 1
         resp = self._session.post(url, json=payload, timeout=60)
-        resp.raise_for_status()
+        _raise_for_status(resp, 'create PQR')
         return resp.json()['id']
 
     def add_comment(self, pqr_id: int, text: str, attach_path: str = None) -> None:
@@ -116,12 +129,20 @@ class PQRClient:
             'is_public': 'True',
         }
         if attach_path and os.path.exists(attach_path):
+            # Long meetings mean big recordings: scale the upload timeout with
+            # the file size (>= 10 min, ~20 s per MB) instead of a fixed 600 s.
+            size_mb = os.path.getsize(attach_path) / (1024 * 1024)
+            timeout = max(600, int(size_mb * 20))
+            _log.info('PQR: uploading attachment %s (%.1f MB, timeout %ss)',
+                      attach_path, size_mb, timeout)
             with open(attach_path, 'rb') as f:
                 files = {'image': (os.path.basename(attach_path), f)}
-                resp = self._session.post(url, data=data, files=files, timeout=600)
+                resp = self._session.post(url, data=data, files=files, timeout=timeout)
         else:
+            if attach_path:
+                _log.warning('PQR: attachment not found, comment sent without it: %s', attach_path)
             resp = self._session.post(url, data=data, timeout=60)
-        resp.raise_for_status()
+        _raise_for_status(resp, 'add comment')
 
 
 def summary_to_html(summary_text: str) -> str:
