@@ -323,6 +323,7 @@ class RecorderWindow(QWidget):
         self._recorder.resumed.connect(self._on_rec_resumed)
         self._recorder.finished.connect(self._on_rec_finished)
         self._recorder.error.connect(self._on_rec_error)
+        self._recorder.notice.connect(lambda m: self._set_status(f'⚠ {m}', '#f9e2af'))
 
         self._build_ui()
         self._load_devices()

@@ -7,12 +7,13 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 from PyQt6.QtWidgets import QApplication
 
 from core.mic_volume import is_mic_muted
+from core import system_audio
 
 # ── Recorder logger ────────────────────────────────────────────────────────────
 LOG_PATH = Path.home() / '.alertas_calendario' / 'recorder.log'
@@ -445,8 +446,10 @@ class _SegmentThread(QThread):
     error = pyqtSignal(str)
 
     def __init__(self, cmd: List[str], output: str, parent=None,
-                 mic: Optional[str] = None, muted: bool = False):
+                 mic: Optional[str] = None, muted: bool = False,
+                 post_process: Optional[Callable[[bool], None]] = None):
         super().__init__(parent)
+        self._post_process = post_process
         self._cmd = cmd
         self._output = output
         self._proc: Optional[subprocess.Popen] = None
@@ -501,12 +504,21 @@ class _SegmentThread(QThread):
             normal_exit = rc in (0, 255) or self._stopping
             file_ok = os.path.exists(self._output) and os.path.getsize(self._output) > 0
 
+            if self._post_process:
+                try:
+                    # e.g. stop loopback capture and mix it in when ok
+                    self._post_process(file_ok and normal_exit)
+                except Exception:
+                    _log.exception('segment post-process failed')
+
             if file_ok and normal_exit:
                 self.done.emit(self._output)
             elif not file_ok:
                 self.error.emit('FFmpeg no pudo iniciar la grabación:\n\n'
                                 + _ffmpeg_error(stderr_text))
         except FileNotFoundError:
+            if self._post_process:
+                self._post_process(False)
             _log.error('ffmpeg not found: %s', self._cmd[0])
             self.error.emit(
                 'FFmpeg no está instalado o no está en el PATH.\n'
@@ -646,9 +658,12 @@ class ScreenRecorder(QObject):
     resumed = pyqtSignal()
     finished = pyqtSignal(str)   # final mp4 path
     error = pyqtSignal(str)
+    notice = pyqtSignal(str)     # non-fatal warning for the user
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._loopback = None
+        self._loopback_warned = False
         self._segments: List[str] = []
         self._seg_thread: Optional[_SegmentThread] = None
         self._concat_thread: Optional[_ConcatThread] = None
@@ -678,8 +693,12 @@ class ScreenRecorder(QObject):
         self._segments = []
         self._seg_idx = 0
         self._state = 'recording'
+        self._loopback_warned = False
         self._launch_segment()
         self.recording_started.emit()
+        if self._loopback_warned:
+            self.notice.emit('No se pudo capturar el audio del sistema: '
+                             'se grabará solo el micrófono.')
 
     def pause(self):
         if self._state != 'recording':
@@ -716,8 +735,29 @@ class ScreenRecorder(QObject):
         # Start muted if the mic is already muted so no audio leaks before the
         # watcher's first poll.
         muted = bool(self._mic) and is_mic_muted(self._mic)
+        # Windows without a dshow loopback device: capture system audio with
+        # WASAPI loopback in parallel and mix it into the segment when done.
+        loopback = None
+        if sys.platform == 'win32' and not self._sys:
+            cap = system_audio.SystemAudioCapture(path + '.sys.wav')
+            if cap.start():
+                loopback = cap
+            else:
+                self._loopback_warned = True
+        post = None
+        if loopback is not None:
+            def post(ok, cap=loopback, seg=path, has_mic=bool(self._mic)):
+                cap.stop()
+                if ok:
+                    system_audio.mix_into_segment(_get_ffmpeg_exe(), seg,
+                                                  cap.wav_path, has_mic)
+                try:
+                    os.remove(cap.wav_path)
+                except OSError:
+                    pass
         self._seg_thread = _SegmentThread(self._build_cmd(path, muted), path, self,
-                                          mic=self._mic, muted=muted)
+                                          mic=self._mic, muted=muted,
+                                          post_process=post)
         self._seg_thread.done.connect(self._on_segment_done)
         self._seg_thread.error.connect(self.error)
         self._seg_thread.start()
