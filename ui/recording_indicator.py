@@ -446,6 +446,20 @@ class RecordingIndicator(QWidget):
             self._btn_pause.setText('⏸')
         self.pause_clicked.emit()
 
+    def set_stopping(self):
+        """Show that the recording is being finalized and ignore further clicks.
+
+        Stopping blocks the UI thread while FFmpeg writes the file, so the
+        indicator must change *before* that, otherwise it keeps showing
+        '● GRABANDO' and the user believes the stop was ignored.
+        """
+        self._paused = True
+        self._dot.setText('⏳ FINALIZANDO…')
+        self._dot.setStyleSheet('color: #fb923c; font-size: 13px; font-weight: bold;')
+        self._btn_pause.setEnabled(False)
+        self._btn_stop.setEnabled(False)
+        self.repaint()
+
     def set_paused(self, paused: bool):
         self._paused = paused
         if paused:
@@ -456,13 +470,6 @@ class RecordingIndicator(QWidget):
             self._dot.setText('● GRABANDO')
             self._dot.setStyleSheet('color: #f38ba8; font-size: 13px; font-weight: bold;')
             self._btn_pause.setText('⏸')
-
-    def set_stopping(self):
-        """Show that the recording is being finalized (non-blocking stop)."""
-        self._dot.setText('⏳ FINALIZANDO…')
-        self._dot.setStyleSheet('color: #fb923c; font-size: 13px; font-weight: bold;')
-        self._btn_pause.setEnabled(False)
-        self._btn_stop.setEnabled(False)
 
     # ── Cleanup ───────────────────────────────────────────────────
 
