@@ -1,3 +1,4 @@
+import logging
 import os
 import subprocess
 import sys
@@ -6,6 +7,8 @@ import tempfile
 from PyQt6.QtCore import QThread, pyqtSignal
 from core.ai_config import get_groq_api_key
 from core.recorder import _get_ffmpeg_exe
+
+_log = logging.getLogger('recorder')
 
 
 class TranscriberThread(QThread):
@@ -54,16 +57,28 @@ class TranscriberThread(QThread):
             tmp_audio = tmp.name
             tmp.close()
 
+            # The timeout must grow with the recording: a fixed 120 s killed the
+            # extraction of long meetings on slow disks. At least 5 min, ~3 s/MB.
+            try:
+                size_mb = os.path.getsize(self._path) / (1024 * 1024)
+            except OSError:
+                size_mb = 0.0
+            extract_timeout = max(300, int(size_mb * 3))
+            _log.info('Transcription: start, file=%s (%.1f MB), extract timeout=%ss',
+                      self._path, size_mb, extract_timeout)
             r = subprocess.run(
                 [_get_ffmpeg_exe(), '-y', '-i', self._path,
                  '-vn', '-acodec', 'libmp3lame', '-ab', '32k', '-ar', '16000',
                  tmp_audio],
-                capture_output=True, timeout=120,
+                capture_output=True, timeout=extract_timeout,
             )
             if r.returncode != 0:
+                _log.error('Transcription: audio extraction failed (rc=%s): %s',
+                           r.returncode, (r.stderr or b'')[-300:].decode('utf-8', 'replace'))
                 raise RuntimeError('No se pudo extraer el audio del video.')
 
             duration = self._probe_duration(tmp_audio)
+            _log.info('Transcription: audio extracted, duration=%.1fs', duration)
             from groq import Groq
             client = Groq(api_key=self._api_key.strip())
 
@@ -109,14 +124,17 @@ class TranscriberThread(QThread):
                 )
                 return
 
+            _log.info('Transcription: done, %d lines', len(lines))
             self.done.emit(transcription)
 
-        except ImportError:
+        except ImportError as e:
+            _log.error('Transcription: failed (%s): %s', type(e).__name__, e, exc_info=True)
             self.error.emit(
                 'El módulo de transcripción no está disponible.\n'
                 'Reinicia la aplicación para instalar las dependencias automáticamente.'
             )
         except Exception as e:
+            _log.error('Transcription: failed (%s): %s', type(e).__name__, e, exc_info=True)
             self.error.emit(self._friendly_error(e))
         finally:
             if tmp_audio and os.path.exists(tmp_audio):
@@ -162,7 +180,7 @@ class TranscriberThread(QThread):
             [_get_ffmpeg_exe(), '-y', '-i', audio_path,
              '-ss', str(start), '-t', str(length),
              '-acodec', 'copy', chunk_path],
-            capture_output=True, timeout=60,
+            capture_output=True, timeout=180,
         )
         if r.returncode != 0:
             raise RuntimeError('No se pudo partir el audio en fragmentos.')
@@ -207,6 +225,9 @@ class TranscriberThread(QThread):
         name = type(exc).__name__
         msg  = str(exc)
 
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return ('Se agotó el tiempo extrayendo el audio de la grabación '
+                    '(reunión muy larga o disco lento). La grabación sigue guardada.')
         if 'AuthenticationError' in name or '401' in msg:
             return (
                 'API key de Groq inválida o expirada.\n'

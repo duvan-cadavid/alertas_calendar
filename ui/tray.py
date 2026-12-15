@@ -118,10 +118,23 @@ class TrayApp:
         window.show()
 
     def show_recorder(self):
-        if self._recorder_window and self._recorder_window.isVisible():
-            self._recorder_window.raise_()
-            self._recorder_window.activateWindow()
-            return
+        # The recorder window is HIDDEN while a meeting is being recorded, so
+        # isVisible() alone is not enough: opening a second window would orphan
+        # the first one (its stop button stops working and FFmpeg keeps
+        # recording in the background — PQR 1829).
+        window = self._recorder_window
+        if window is not None:
+            try:
+                if window.isVisible():
+                    window.raise_()
+                    window.activateWindow()
+                    return
+                if window.is_recording():
+                    window.focus_recording()
+                    return
+            except RuntimeError:
+                # The Qt object behind the window was already deleted.
+                self._recorder_window = None
         try:
             from ui.recorder_window import RecorderWindow
             self._recorder_window = RecorderWindow(self.config)
@@ -233,9 +246,14 @@ class TrayApp:
     def _on_alert_destroyed(self):
         self._alert_window = None
         if self._dashboard_window:
-            self._dashboard_window.show()
-            self._dashboard_window.raise_()
-            self._dashboard_window.activateWindow()
+            try:
+                self._dashboard_window.show()
+                self._dashboard_window.raise_()
+                self._dashboard_window.activateWindow()
+            except RuntimeError:
+                # "wrapped C/C++ object of type DashboardWindow has been
+                # deleted": the dashboard was closed; it is rebuilt on demand.
+                self._dashboard_window = None
 
 
     def _on_attendance_confirmed(self, appt: Appointment):

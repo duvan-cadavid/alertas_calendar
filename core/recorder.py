@@ -1,4 +1,5 @@
 import logging
+import logging.handlers
 import os
 import sys
 import shutil
@@ -7,22 +8,58 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 from PyQt6.QtWidgets import QApplication
 
 from core.mic_volume import is_mic_muted
+from core import system_audio
 
 # ── Recorder logger ────────────────────────────────────────────────────────────
 LOG_PATH = Path.home() / '.alertas_calendario' / 'recorder.log'
+LOG_MAX_BYTES = 20 * 1024 * 1024
+LOG_BACKUPS = 2   # recorder.log.1, recorder.log.2
+
+
+def log_files() -> List[Path]:
+    """Every existing recorder log file, oldest first (backups, then current)."""
+    files = [LOG_PATH.with_name(f'{LOG_PATH.name}.{i}') for i in range(LOG_BACKUPS, 0, -1)]
+    files.append(LOG_PATH)
+    return [p for p in files if p.exists() and p.stat().st_size > 0]
+
+
+def compact_ffmpeg_stderr(text: str) -> str:
+    """Drop FFmpeg's per-second progress lines, keeping a sample of them.
+
+    A 45-minute recording prints ~2,700 progress lines; logging them all made
+    recorder.log reach 70 MB. The sample keeps the speed/fps trend (what showed
+    that FFmpeg could not keep up in real time) at a tiny fraction of the size.
+    """
+    kept, progress = [], []
+    for line in text.splitlines():
+        if line.lstrip().startswith('frame=') or ('speed=' in line and 'time=' in line):
+            progress.append(line.strip())
+        else:
+            kept.append(line)
+    if progress:
+        step = max(1, len(progress) // 20)
+        sampled = progress[::step]
+        if progress[-1] not in sampled:
+            sampled.append(progress[-1])
+        kept.append(f'-- {len(progress)} FFmpeg progress lines, {len(sampled)} sampled --')
+        kept.extend(sampled)
+    return '\n'.join(kept)
 
 def _setup_logger() -> logging.Logger:
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger('recorder')
     if not logger.handlers:
         logger.setLevel(logging.DEBUG)
-        fh = logging.FileHandler(LOG_PATH, encoding='utf-8')
+        # Rotating, so a long-lived install never grows an unbounded file: the
+        # bug report attaches the current file and its backups (every line).
+        fh = logging.handlers.RotatingFileHandler(
+            LOG_PATH, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding='utf-8')
         fh.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
         logger.addHandler(fh)
     return logger
@@ -427,6 +464,17 @@ def _ffmpeg_error(stderr: str) -> str:
     return '\n'.join(error_lines) if error_lines else 'Sin detalles de FFmpeg.'
 
 
+# Seconds FFmpeg gets to finalize after 'q' before it is killed. Generous
+# because an overloaded encoder has a long queue of frames to flush.
+_GRACEFUL_STOP_TIMEOUT = 60
+
+# Capture load. The original 30 fps / preset fast could not be sustained on
+# modest Windows PCs (speed=0.044x in PQR 1363); a meeting screen recording is
+# fine at 15 fps and 'veryfast' costs far less CPU at the same CRF.
+_CAPTURE_FPS = '15'
+_X264_PRESET = 'veryfast'
+
+
 # ── Segment thread ────────────────────────────────────────────────────────────
 
 class _SegmentThread(QThread):
@@ -434,12 +482,15 @@ class _SegmentThread(QThread):
     error = pyqtSignal(str)
 
     def __init__(self, cmd: List[str], output: str, parent=None,
-                 mic: Optional[str] = None, muted: bool = False):
+                 mic: Optional[str] = None, muted: bool = False,
+                 post_process: Optional[Callable[[bool], None]] = None):
         super().__init__(parent)
+        self._post_process = post_process
         self._cmd = cmd
         self._output = output
         self._proc: Optional[subprocess.Popen] = None
         self._stopping = False
+        self._killed = False
         self._mic = mic
         self._muted = muted
         self._stdin_lock = threading.Lock()
@@ -474,6 +525,18 @@ class _SegmentThread(QThread):
             if self._mic:
                 threading.Thread(target=self._watch_mute, daemon=True).start()
 
+            # stop() may have run before Popen returned (self._proc was None then),
+            # so its 'q' went nowhere and FFmpeg would record forever.
+            if self._stopping:
+                _log.warning('stop() arrived before FFmpeg was spawned; sending q now')
+                try:
+                    with self._stdin_lock:
+                        self._proc.stdin.write(b'q')
+                        self._proc.stdin.flush()
+                        self._proc.stdin.close()
+                except Exception:
+                    pass
+
             self._proc.wait()           # blocks until FFmpeg exits
             reader.join(timeout=3)
             stderr_bytes = b''.join(buf)
@@ -483,18 +546,33 @@ class _SegmentThread(QThread):
             _log.info('FFmpeg segment finished — rc=%d stopping=%s file_ok=%s',
                       rc, self._stopping,
                       os.path.exists(self._output) and os.path.getsize(self._output) > 0)
-            _log.info('FFmpeg stderr:\n%s', stderr_text)
+            _log.info('FFmpeg stderr:\n%s', compact_ffmpeg_stderr(stderr_text))
 
             # 0 = natural end, 255 = received 'q', negative = killed
             normal_exit = rc in (0, 255) or self._stopping
             file_ok = os.path.exists(self._output) and os.path.getsize(self._output) > 0
+
+            if self._post_process:
+                try:
+                    # e.g. stop loopback capture and mix it in when ok
+                    self._post_process(file_ok and normal_exit)
+                except Exception:
+                    _log.exception('segment post-process failed')
 
             if file_ok and normal_exit:
                 self.done.emit(self._output)
             elif not file_ok:
                 self.error.emit('FFmpeg no pudo iniciar la grabación:\n\n'
                                 + _ffmpeg_error(stderr_text))
+            else:
+                # FFmpeg died on its own (not stopped by us, rc not 0/255). No
+                # signal used to be emitted, leaving the recorder state stuck.
+                _log.error('FFmpeg exited unexpectedly (rc=%s) without a stop request', rc)
+                self.error.emit('FFmpeg terminó inesperadamente durante la grabación '
+                                f'(código {rc}).')
         except FileNotFoundError:
+            if self._post_process:
+                self._post_process(False)
             _log.error('ffmpeg not found: %s', self._cmd[0])
             self.error.emit(
                 'FFmpeg no está instalado o no está en el PATH.\n'
@@ -528,19 +606,33 @@ class _SegmentThread(QThread):
                     return
 
     def stop(self):
+        """Ask FFmpeg to finish WITHOUT blocking the caller (the UI thread).
+
+        The graceful 'q' + wait + kill sequence runs in a helper thread; the
+        segment's run() loop emits done/error once the process exits. On a
+        machine where FFmpeg cannot keep up (speed << 1x) finalizing can take
+        long, and blocking the UI here froze the window (PQR 1363).
+        """
         self._stopping = True
         if self._proc and self._proc.poll() is None:
+            threading.Thread(target=self._stop_worker, daemon=True).start()
+
+    def _stop_worker(self):
+        try:
+            # Send 'q' — FFmpeg stops gracefully and writes the final atoms
+            with self._stdin_lock:
+                self._proc.stdin.write(b'q')
+                self._proc.stdin.flush()
+                self._proc.stdin.close()
+            self._proc.wait(timeout=_GRACEFUL_STOP_TIMEOUT)
+        except Exception:
+            _log.warning('FFmpeg did not stop in %ds — killing it; the '
+                         'fragmented mp4 stays recoverable.', _GRACEFUL_STOP_TIMEOUT)
+            self._killed = True
             try:
-                # Send 'q' — FFmpeg stops gracefully and writes the moov atom
-                with self._stdin_lock:
-                    self._proc.stdin.write(b'q')
-                    self._proc.stdin.flush()
-                    self._proc.stdin.close()
-                # Allow up to 30 s to finalize the file (large moov atoms)
-                self._proc.wait(timeout=30)
-            except Exception:
                 self._proc.kill()
-                self._proc.wait()
+            except Exception:
+                pass
 
 
 # ── Concat thread ─────────────────────────────────────────────────────────────
@@ -555,6 +647,16 @@ class _ConcatThread(QThread):
         self._segments = segments
         self._output = output
         self._tmp = tmp
+
+    def _save_segments(self) -> str:
+        """Copy the raw segments next to the output so nothing is lost."""
+        try:
+            base = os.path.splitext(self._output)[0]
+            for i, seg in enumerate(self._segments, 1):
+                shutil.copy2(seg, f'{base}_parte{i}.mp4')
+            return os.path.dirname(self._output)
+        except Exception:
+            return ''
 
     def run(self):
         try:
@@ -580,7 +682,18 @@ class _ConcatThread(QThread):
             extra = {'creationflags': subprocess.CREATE_NO_WINDOW} if sys.platform == 'win32' else {}
             r = subprocess.run(cmd, capture_output=True, timeout=600, **extra)
             if r.returncode != 0:
-                raise RuntimeError(r.stderr.decode(errors='replace')[-400:])
+                # A segment may be truncated (FFmpeg had to be killed): retry
+                # tolerating damaged packets so the meeting is not lost.
+                _log.warning('concat failed, retrying tolerant: %s',
+                             r.stderr.decode(errors='replace')[-300:])
+                tolerant = cmd[:2] + ['-err_detect', 'ignore_err', '-fflags', '+discardcorrupt+genpts'] + cmd[2:]
+                r = subprocess.run(tolerant, capture_output=True, timeout=600, **extra)
+            if r.returncode != 0:
+                saved = self._save_segments()
+                raise RuntimeError(
+                    'No se pudo unir la grabación.'
+                    + (f'\nLos fragmentos quedaron guardados en:\n{saved}' if saved else '')
+                    + '\n\n' + r.stderr.decode(errors='replace')[-300:])
             self.done.emit(self._output)
         except Exception as e:
             self.error.emit(str(e))
@@ -599,9 +712,12 @@ class ScreenRecorder(QObject):
     resumed = pyqtSignal()
     finished = pyqtSignal(str)   # final mp4 path
     error = pyqtSignal(str)
+    notice = pyqtSignal(str)     # non-fatal warning for the user
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._loopback = None
+        self._loopback_warned = False
         self._segments: List[str] = []
         self._seg_thread: Optional[_SegmentThread] = None
         self._concat_thread: Optional[_ConcatThread] = None
@@ -611,6 +727,7 @@ class ScreenRecorder(QObject):
         self._out: str = ''
         self._tmp: Optional[tempfile.TemporaryDirectory] = None
         self._seg_idx = 0
+        self._finishing = False
         self._state = 'idle'   # idle | recording | pausing | paused | stopping
 
     @property
@@ -630,9 +747,14 @@ class ScreenRecorder(QObject):
         self._tmp = tempfile.TemporaryDirectory()
         self._segments = []
         self._seg_idx = 0
+        self._finishing = False
         self._state = 'recording'
+        self._loopback_warned = False
         self._launch_segment()
         self.recording_started.emit()
+        if self._loopback_warned:
+            self.notice.emit('No se pudo capturar el audio del sistema: '
+                             'se grabará solo el micrófono.')
 
     def pause(self):
         if self._state != 'recording':
@@ -651,7 +773,13 @@ class ScreenRecorder(QObject):
     def stop(self):
         if self._state == 'idle':
             return
-        if self._state in ('recording', 'pausing'):
+        if self._state == 'pausing':
+            # pause() already asked the segment to stop, so its done/error signal
+            # is guaranteed to arrive (possibly still queued although the thread
+            # is no longer running). _on_segment_done() finishes in 'stopping';
+            # finishing here would concat without that last segment.
+            self._state = 'stopping'
+        elif self._state == 'recording':
             self._state = 'stopping'
             if self._seg_thread and self._seg_thread.isRunning():
                 self._seg_thread.stop()
@@ -669,10 +797,31 @@ class ScreenRecorder(QObject):
         # Start muted if the mic is already muted so no audio leaks before the
         # watcher's first poll.
         muted = bool(self._mic) and is_mic_muted(self._mic)
+        # Windows without a dshow loopback device: capture system audio with
+        # WASAPI loopback in parallel and mix it into the segment when done.
+        loopback = None
+        if sys.platform == 'win32' and not self._sys:
+            cap = system_audio.SystemAudioCapture(path + '.sys.wav')
+            if cap.start():
+                loopback = cap
+            else:
+                self._loopback_warned = True
+        post = None
+        if loopback is not None:
+            def post(ok, cap=loopback, seg=path, has_mic=bool(self._mic)):
+                cap.stop()
+                if ok:
+                    system_audio.mix_into_segment(_get_ffmpeg_exe(), seg,
+                                                  cap.wav_path, has_mic)
+                try:
+                    os.remove(cap.wav_path)
+                except OSError:
+                    pass
         self._seg_thread = _SegmentThread(self._build_cmd(path, muted), path, self,
-                                          mic=self._mic, muted=muted)
+                                          mic=self._mic, muted=muted,
+                                          post_process=post)
         self._seg_thread.done.connect(self._on_segment_done)
-        self._seg_thread.error.connect(self.error)
+        self._seg_thread.error.connect(self._on_segment_error)
         self._seg_thread.start()
 
     def _on_segment_done(self, path: str):
@@ -684,11 +833,38 @@ class ScreenRecorder(QObject):
         elif s == 'stopping':
             self._finish()
 
+    def _on_segment_error(self, msg: str):
+        """A segment failed: never leave the recorder stuck in recording/stopping.
+
+        Earlier segments (after a pause/resume) are kept and finalized so the
+        meeting is not lost; otherwise the state returns to idle.
+        """
+        _log.error('Segment error in state=%s (segments so far=%d): %s',
+                   self._state, len(self._segments), msg)
+        if self._state == 'idle' or self._finishing:
+            return
+        if self._segments:
+            self._state = 'stopping'
+            self._finish()
+            return
+        self._state = 'idle'
+        if self._tmp is not None:
+            try:
+                self._tmp.cleanup()
+            except Exception:
+                pass
+            self._tmp = None
+        self.error.emit(msg)
+
     def _finish(self):
+        if self._finishing:
+            _log.warning('_finish() called twice; ignoring the second call')
+            return
         if not self._segments:
             self.error.emit('No se grabó ningún segmento.')
             self._state = 'idle'
             return
+        self._finishing = True
         tmp = self._tmp
         self._tmp = None
         self._concat_thread = _ConcatThread(self._segments, self._out, tmp, self)
@@ -697,10 +873,12 @@ class ScreenRecorder(QObject):
         self._concat_thread.start()
 
     def _on_concat_done(self, path: str):
+        self._finishing = False
         self._state = 'idle'
         self.finished.emit(path)
 
     def _on_concat_error(self, msg: str):
+        self._finishing = False
         self._state = 'idle'
         self.error.emit(msg)
 
@@ -717,7 +895,7 @@ class ScreenRecorder(QObject):
                 '-f', 'gdigrab',
                 '-offset_x', str(s.x), '-offset_y', str(s.y),
                 '-video_size', f'{s.width}x{s.height}',
-                '-framerate', '30', '-i', 'desktop',
+                '-framerate', _CAPTURE_FPS, '-i', 'desktop',
             ]
             _log.info('Windows gdigrab: offset=(%d,%d), size=%dx%d',
                       s.x, s.y, s.width, s.height)
@@ -726,7 +904,7 @@ class ScreenRecorder(QObject):
             cmd += [
                 '-f', 'x11grab',
                 '-video_size', f'{s.width}x{s.height}',
-                '-framerate', '30',
+                '-framerate', _CAPTURE_FPS,
                 '-i', f'{disp}+{s.x},{s.y}',
             ]
             _log.info('X11 x11grab: display=%s, offset=(%d,%d), size=%dx%d',
@@ -763,7 +941,7 @@ class ScreenRecorder(QObject):
             '-level:v', '4.0',
             '-pix_fmt', 'yuv420p',
             '-crf', '28',
-            '-preset', 'fast',
+            '-preset', _X264_PRESET,
         ]
 
         mic_vol = f'volume@mic={0 if muted else 1}'
@@ -779,6 +957,13 @@ class ScreenRecorder(QObject):
             cmd += ['-c:a', 'aac', '-b:a', '128k']
         else:
             cmd += ['-an']
+
+        # Fragmented mp4: the moov is written up front and every ~2 s a
+        # fragment is flushed, so a segment is playable/recoverable even if
+        # FFmpeg is killed or crashes. _ConcatThread remuxes it to a regular
+        # faststart mp4 at the end.
+        cmd += ['-movflags', '+frag_keyframe+empty_moov+default_base_moof',
+                '-frag_duration', '2000000']
 
         cmd.append(output)
         _log.info('mic=%r  sys_audio=%r', self._mic, self._sys)

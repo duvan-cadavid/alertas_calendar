@@ -38,6 +38,8 @@ a = Analysis(
         'anyio',
         'sniffio',
         'distro',
+        'pyaudiowpatch',
+        'core.system_audio',
     ] + collect_submodules('groq') + collect_submodules('httpx'),
     hookspath=[],
     hooksconfig={},
