@@ -914,7 +914,17 @@ class RecorderWindow(QWidget):
             self._border.close()
             self._border = None
         self.show()
+        self.raise_()
+        self.activateWindow()
         self._set_status(f'✗ Error: {msg[:120]}', '#f38ba8')
+        # The status bar is easy to miss (the window was hidden while
+        # recording) — tell the user explicitly instead of returning silently
+        # to the start screen.
+        from PyQt6.QtWidgets import QMessageBox
+        QMessageBox.warning(
+            self, 'Error al finalizar la grabación',
+            'No se pudo finalizar la grabación de la reunión.\n\n'
+            f'{msg[:600]}')
 
     # ── Indicator ─────────────────────────────────────────────────
 
@@ -943,6 +953,7 @@ class RecorderWindow(QWidget):
     def _on_indicator_stop(self):
         if self._indicator:
             self._indicator._clock.stop()
+            self._indicator.set_stopping()
         self._recorder.stop()
 
     # ── Transcription & Summary ───────────────────────────────────

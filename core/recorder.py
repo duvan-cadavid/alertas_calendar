@@ -427,6 +427,17 @@ def _ffmpeg_error(stderr: str) -> str:
     return '\n'.join(error_lines) if error_lines else 'Sin detalles de FFmpeg.'
 
 
+# Seconds FFmpeg gets to finalize after 'q' before it is killed. Generous
+# because an overloaded encoder has a long queue of frames to flush.
+_GRACEFUL_STOP_TIMEOUT = 60
+
+# Capture load. The original 30 fps / preset fast could not be sustained on
+# modest Windows PCs (speed=0.044x in PQR 1363); a meeting screen recording is
+# fine at 15 fps and 'veryfast' costs far less CPU at the same CRF.
+_CAPTURE_FPS = '15'
+_X264_PRESET = 'veryfast'
+
+
 # ── Segment thread ────────────────────────────────────────────────────────────
 
 class _SegmentThread(QThread):
@@ -440,6 +451,7 @@ class _SegmentThread(QThread):
         self._output = output
         self._proc: Optional[subprocess.Popen] = None
         self._stopping = False
+        self._killed = False
         self._mic = mic
         self._muted = muted
         self._stdin_lock = threading.Lock()
@@ -528,19 +540,33 @@ class _SegmentThread(QThread):
                     return
 
     def stop(self):
+        """Ask FFmpeg to finish WITHOUT blocking the caller (the UI thread).
+
+        The graceful 'q' + wait + kill sequence runs in a helper thread; the
+        segment's run() loop emits done/error once the process exits. On a
+        machine where FFmpeg cannot keep up (speed << 1x) finalizing can take
+        long, and blocking the UI here froze the window (PQR 1363).
+        """
         self._stopping = True
         if self._proc and self._proc.poll() is None:
+            threading.Thread(target=self._stop_worker, daemon=True).start()
+
+    def _stop_worker(self):
+        try:
+            # Send 'q' — FFmpeg stops gracefully and writes the final atoms
+            with self._stdin_lock:
+                self._proc.stdin.write(b'q')
+                self._proc.stdin.flush()
+                self._proc.stdin.close()
+            self._proc.wait(timeout=_GRACEFUL_STOP_TIMEOUT)
+        except Exception:
+            _log.warning('FFmpeg did not stop in %ds — killing it; the '
+                         'fragmented mp4 stays recoverable.', _GRACEFUL_STOP_TIMEOUT)
+            self._killed = True
             try:
-                # Send 'q' — FFmpeg stops gracefully and writes the moov atom
-                with self._stdin_lock:
-                    self._proc.stdin.write(b'q')
-                    self._proc.stdin.flush()
-                    self._proc.stdin.close()
-                # Allow up to 30 s to finalize the file (large moov atoms)
-                self._proc.wait(timeout=30)
-            except Exception:
                 self._proc.kill()
-                self._proc.wait()
+            except Exception:
+                pass
 
 
 # ── Concat thread ─────────────────────────────────────────────────────────────
@@ -555,6 +581,16 @@ class _ConcatThread(QThread):
         self._segments = segments
         self._output = output
         self._tmp = tmp
+
+    def _save_segments(self) -> str:
+        """Copy the raw segments next to the output so nothing is lost."""
+        try:
+            base = os.path.splitext(self._output)[0]
+            for i, seg in enumerate(self._segments, 1):
+                shutil.copy2(seg, f'{base}_parte{i}.mp4')
+            return os.path.dirname(self._output)
+        except Exception:
+            return ''
 
     def run(self):
         try:
@@ -580,7 +616,18 @@ class _ConcatThread(QThread):
             extra = {'creationflags': subprocess.CREATE_NO_WINDOW} if sys.platform == 'win32' else {}
             r = subprocess.run(cmd, capture_output=True, timeout=600, **extra)
             if r.returncode != 0:
-                raise RuntimeError(r.stderr.decode(errors='replace')[-400:])
+                # A segment may be truncated (FFmpeg had to be killed): retry
+                # tolerating damaged packets so the meeting is not lost.
+                _log.warning('concat failed, retrying tolerant: %s',
+                             r.stderr.decode(errors='replace')[-300:])
+                tolerant = cmd[:2] + ['-err_detect', 'ignore_err', '-fflags', '+discardcorrupt+genpts'] + cmd[2:]
+                r = subprocess.run(tolerant, capture_output=True, timeout=600, **extra)
+            if r.returncode != 0:
+                saved = self._save_segments()
+                raise RuntimeError(
+                    'No se pudo unir la grabación.'
+                    + (f'\nLos fragmentos quedaron guardados en:\n{saved}' if saved else '')
+                    + '\n\n' + r.stderr.decode(errors='replace')[-300:])
             self.done.emit(self._output)
         except Exception as e:
             self.error.emit(str(e))
@@ -717,7 +764,7 @@ class ScreenRecorder(QObject):
                 '-f', 'gdigrab',
                 '-offset_x', str(s.x), '-offset_y', str(s.y),
                 '-video_size', f'{s.width}x{s.height}',
-                '-framerate', '30', '-i', 'desktop',
+                '-framerate', _CAPTURE_FPS, '-i', 'desktop',
             ]
             _log.info('Windows gdigrab: offset=(%d,%d), size=%dx%d',
                       s.x, s.y, s.width, s.height)
@@ -726,7 +773,7 @@ class ScreenRecorder(QObject):
             cmd += [
                 '-f', 'x11grab',
                 '-video_size', f'{s.width}x{s.height}',
-                '-framerate', '30',
+                '-framerate', _CAPTURE_FPS,
                 '-i', f'{disp}+{s.x},{s.y}',
             ]
             _log.info('X11 x11grab: display=%s, offset=(%d,%d), size=%dx%d',
@@ -763,7 +810,7 @@ class ScreenRecorder(QObject):
             '-level:v', '4.0',
             '-pix_fmt', 'yuv420p',
             '-crf', '28',
-            '-preset', 'fast',
+            '-preset', _X264_PRESET,
         ]
 
         mic_vol = f'volume@mic={0 if muted else 1}'
@@ -779,6 +826,13 @@ class ScreenRecorder(QObject):
             cmd += ['-c:a', 'aac', '-b:a', '128k']
         else:
             cmd += ['-an']
+
+        # Fragmented mp4: the moov is written up front and every ~2 s a
+        # fragment is flushed, so a segment is playable/recoverable even if
+        # FFmpeg is killed or crashes. _ConcatThread remuxes it to a regular
+        # faststart mp4 at the end.
+        cmd += ['-movflags', '+frag_keyframe+empty_moov+default_base_moof',
+                '-frag_duration', '2000000']
 
         cmd.append(output)
         _log.info('mic=%r  sys_audio=%r', self._mic, self._sys)
