@@ -1,3 +1,4 @@
+import logging
 import os
 import sys
 from datetime import datetime
@@ -17,10 +18,15 @@ from config.settings import Config
 from core.recorder import ScreenRecorder, ScreenInfo, get_screens, get_audio_devices, resolve_mic_id, ffmpeg_available, LOG_PATH
 from core.transcriber import TranscriberThread
 from core.summarizer import SummarizerThread
-from core.pqr_client import PQRClient, build_pqr_description
+from core.pqr_client import (
+    PQRClient, build_pqr_description, summary_to_html, transcript_to_html,
+    PRIORITY_ALTA, STATE_EN_PROCESO,
+)
 from core.task_extractor import TaskExtractorThread
 from core.task_scheduler import TaskSchedulerThread
 from api.client import GoujanaClient, Customer, Appointment
+
+_log = logging.getLogger('recorder')   # same file as core/recorder.py (recorder.log)
 
 
 class ScreenThumbnailSelector(QWidget):
@@ -254,9 +260,16 @@ class _PQRCreationThread(QThread):
 
     def __init__(self, pqr_client: PQRClient, customer_id: int, title: str,
                  description_html: str, comment_text: str, attach_path: str,
-                 causing_by: int = None, parent=None):
+                 causing_by: int = None, state: str = None, priority: str = None,
+                 existing_pqr_id: int = None, parent=None):
         super().__init__(parent)
         self._pqr = pqr_client
+        self._state = state
+        self._priority = priority
+        # Set as soon as the PQR exists, so a failure uploading the recording
+        # does not lose the id (a retry then only re-sends the comment instead
+        # of creating a duplicate PQR).
+        self.created_pqr_id = existing_pqr_id
         self._customer_id = customer_id
         self._title = title
         self._description = description_html
@@ -266,12 +279,25 @@ class _PQRCreationThread(QThread):
 
     def run(self):
         try:
-            pqr_id = self._pqr.create_pqr(self._customer_id, self._title, self._description,
-                                          causing_by=self._causing_by)
-            self._pqr.add_comment(pqr_id, self._comment_text, attach_path=self._attach_path)
-            self.done.emit(pqr_id)
+            if self.created_pqr_id is None:
+                extra = {}
+                if self._state:
+                    extra['state'] = self._state
+                if self._priority:
+                    extra['priority'] = self._priority
+                _log.info('PQR: creating (customer=%s, title=%r)', self._customer_id, self._title)
+                self.created_pqr_id = self._pqr.create_pqr(
+                    self._customer_id, self._title, self._description,
+                    causing_by=self._causing_by, **extra)
+                _log.info('PQR: created #%s', self.created_pqr_id)
+            _log.info('PQR: attaching recording %s to #%s', self._attach_path, self.created_pqr_id)
+            self._pqr.add_comment(self.created_pqr_id, self._comment_text,
+                                  attach_path=self._attach_path)
+            _log.info('PQR: #%s complete', self.created_pqr_id)
+            self.done.emit(self.created_pqr_id)
         except Exception as e:
-            self.fail.emit(str(e))
+            _log.error('PQR: failed (%s): %s', type(e).__name__, e, exc_info=True)
+            self.fail.emit(f'{type(e).__name__}: {e}')
 
 
 class RecorderWindow(QWidget):
@@ -313,6 +339,8 @@ class RecorderWindow(QWidget):
         self._pqr_thread: Optional[_PQRCreationThread] = None
         self._pqr_pending = False   # resumen listo, esperando que se elija cliente
         self._pqr_id: Optional[int] = None
+        self._pqr_partial_id: Optional[int] = None   # PQR creado pero sin la grabación adjunta
+        self._meeting_finished = False   # la reunión anterior ya terminó → su estado no debe filtrarse a la siguiente
 
         # ── Tareas resultantes (propuestas por IA, el asesor confirma) ──
         self._task_extractor_thread: Optional[TaskExtractorThread] = None
@@ -853,6 +881,7 @@ class RecorderWindow(QWidget):
         self._sum_text   = ''
         self._trans_done = False
         self._sum_done   = False
+        self._reset_meeting_state()
 
         # Prefer index-based lookup (O(1), same session) then fall back to
         # name match in case screens were reconnected since _load_devices ran.
@@ -877,6 +906,33 @@ class RecorderWindow(QWidget):
         _log.info('Recording output: %s', self._current_output)
 
         self._recorder.start(screen, self._current_output, mic=mic, sys_audio=sys_audio)
+
+    def _reset_meeting_state(self):
+        """Clears everything that belongs to ONE meeting (customer, PQR state,
+        results window). Without this a second recording in the same session
+        went to the previous customer and never created its own PQR.
+
+        A customer picked BEFORE the first recording is kept: it is only cleared
+        once a previous meeting has finished (``_meeting_finished``)."""
+        if self._meeting_finished:
+            self._selected_customer = None
+            self._customer_selected_lbl.setText('⚠  Ningún cliente seleccionado')
+            self._customer_selected_lbl.setStyleSheet(
+                'color:#fb923c; font-size:12px; font-weight:bold;')
+            self._customer_results.clear()
+            self._customer_search_edit.clear()
+            self._appt_combo.blockSignals(True)
+            self._appt_combo.setCurrentIndex(0)
+            self._appt_combo.blockSignals(False)
+        self._meeting_finished = False
+        self._pqr_pending = False
+        self._pqr_id = None
+        self._pqr_partial_id = None
+        # Do not reuse the previous results window (it would receive this
+        # meeting's summary/PQR status); keep it open for the user to read.
+        self._results_win = None
+        _log.info('Meeting state reset (customer=%s)',
+                  self._selected_customer.id if self._selected_customer else None)
 
     # ── Recorder signals ──────────────────────────────────────────
 
@@ -903,6 +959,8 @@ class RecorderWindow(QWidget):
         if self._border:
             self._border.close()
             self._border = None
+        self._meeting_finished = True
+        _log.info('Recording finished: %s (exists=%s)', path, os.path.exists(path))
         self._set_status('✓ Grabación guardada. Transcribiendo…', '#4ade80')
         self._start_transcription(path)
 
@@ -948,6 +1006,7 @@ class RecorderWindow(QWidget):
     # ── Transcription & Summary ───────────────────────────────────
 
     def _start_transcription(self, path: str):
+        _log.info('Transcription: starting for %s', path)
         self._transcriber = TranscriberThread(path, self)
         self._transcriber.progress.connect(lambda msg: self._set_status(msg, '#89b4fa'))
         self._transcriber.done.connect(self._on_trans_done)
@@ -955,6 +1014,7 @@ class RecorderWindow(QWidget):
         self._transcriber.start()
 
     def _on_trans_done(self, text: str):
+        _log.info('Transcription: finished (%d chars)', len(text))
         self._trans_text = text
         self._trans_done = True
         txt_path = os.path.splitext(self._current_output)[0] + '_transcripcion.txt'
@@ -967,11 +1027,16 @@ class RecorderWindow(QWidget):
         self._check_open_results()
 
     def _on_trans_error(self, msg: str):
+        _log.error('Transcription: error reported to UI: %s', msg)
         self._trans_text = f'Error en transcripción:\n{msg}'
         self._trans_done = True
         self._check_open_results()
+        # No summary will follow: still create the PQR (with the recording and
+        # the error notice) so the meeting is never lost.
+        self._create_pqr()
 
     def _start_summary(self, transcription: str):
+        _log.info('Summary: starting (%d chars of transcript)', len(transcription))
         self._summarizer = SummarizerThread(transcription, self)
         self._summarizer.progress.connect(lambda msg: self._set_status(msg, '#89b4fa'))
         self._summarizer.done.connect(self._on_sum_done)
@@ -979,6 +1044,7 @@ class RecorderWindow(QWidget):
         self._summarizer.start()
 
     def _on_sum_done(self, text: str):
+        _log.info('Summary: finished (%d chars)', len(text))
         self._sum_text = text
         self._sum_done = True
         sum_path = os.path.splitext(self._current_output)[0] + '_resumen.txt'
@@ -1070,71 +1136,119 @@ class RecorderWindow(QWidget):
         """Crea el PQR de la reunión con resumen+transcripción y la grabación
         adjunta en un comentario, ver core/pqr_client.py.
 
-        Requiere un cliente ya seleccionado (bloqueado en _on_start_clicked)
-        y una transcripción/resumen sin error.
+        Requiere un cliente ya seleccionado. Si la transcripción o el resumen
+        fallaron, el PQR se crea igual (estado "En proceso", prioridad alta)
+        con la grabación adjunta y un aviso del error, para que la reunión
+        nunca se pierda. También se usa como "Reintentar" desde la ventana de
+        resultados (si el PQR ya existía pero la grabación no subió, solo
+        reenvía el comentario con el adjunto).
         """
+        if self._pqr_id is not None:
+            _log.info('PQR: already created (#%s), skipping', self._pqr_id)
+            return
         if not self._selected_customer:
             # Se pide DESPUÉS de grabar, no antes de empezar. Deja la creación
             # del PQR en espera y trae la ventana al frente (normalmente está
             # oculta desde que arrancó la grabación, ver _on_rec_started) para
             # que el profesional elija el cliente — _on_customer_picked/
             # _on_appt_combo_changed reintentan solos en cuanto lo haga.
+            _log.info('PQR: waiting for the user to pick a customer')
             self._pqr_pending = True
             self.show()
             self.raise_()
             self.activateWindow()
-            self._set_status(
+            self._report_pqr_status(
                 '⚠  Elige el cliente de esta reunión para crear el PQR (arriba, sección Cliente).',
                 '#fb923c')
-            return
-        if self._trans_text.startswith('Error en transcripción') or \
-                self._sum_text.startswith('Error al generar resumen'):
-            self._set_status('⚠  No se creó el PQR: hubo un error en la transcripción/resumen.',
-                             '#fb923c')
             return
         if self._pqr_thread and self._pqr_thread.isRunning():
             return
 
+        trans_failed = self._trans_text.startswith('Error en transcripción')
+        sum_failed = self._sum_text.startswith('Error al generar resumen')
+        if trans_failed and not self._sum_text:
+            sum_failed = True   # no summary can exist without a transcript
+        incomplete = trans_failed or sum_failed
+        _log.info('PQR: start (customer=%s, trans_failed=%s, sum_failed=%s, retry_of=%s)',
+                  self._selected_customer.id, trans_failed, sum_failed, self._pqr_partial_id)
+
         customer = self._selected_customer
         when = datetime.now().strftime('%Y-%m-%d %H:%M')
         title = f'Acta de reunión — {customer.full_name} — {when}'
-        description = build_pqr_description(self._sum_text, self._trans_text)
+        comment_text = 'Grabación completa de la reunión adjunta.'
+        if not incomplete:
+            description = build_pqr_description(self._sum_text, self._trans_text)
+        else:
+            notice = ('<p><strong>⚠ Esta acta se generó incompleta: falló el procesamiento '
+                      'automático. La grabación completa está adjunta en el comentario.</strong></p>')
+            if trans_failed:
+                notice += f'<pre>{self._html_escape(self._trans_text)}</pre>'
+                description = notice
+            else:
+                description = (notice + f'<pre>{self._html_escape(self._sum_text)}</pre>\n<hr />\n'
+                               + transcript_to_html(self._trans_text))
+            title += ' (incompleta)'
+            comment_text = ('Grabación completa de la reunión adjunta. '
+                            'El resumen/transcripción automáticos fallaron: revisar el video.')
 
         pqr_client = PQRClient(self._config.server_url, self._config.api_token)
         self._pqr_thread = _PQRCreationThread(
             pqr_client, customer.id, title, description,
-            comment_text='Grabación completa de la reunión adjunta.',
+            comment_text=comment_text,
             attach_path=self._current_output,
             causing_by=int(self._config.user_id) if self._config.user_id else None,
+            state=STATE_EN_PROCESO if incomplete else None,
+            priority=PRIORITY_ALTA if incomplete else None,
+            existing_pqr_id=self._pqr_partial_id,
             parent=self)
         self._pqr_thread.done.connect(self._on_pqr_done)
         self._pqr_thread.fail.connect(self._on_pqr_fail)
-        self._report_pqr_status('☁  Creando PQR de la reunión…', '#89b4fa')
+        self._report_pqr_status('☁  Creando PQR de la reunión…', '#89b4fa', retry=False)
         self._pqr_thread.start()
 
-    def _report_pqr_status(self, text: str, color: str):
+    @staticmethod
+    def _html_escape(text: str) -> str:
+        from html import escape
+        return escape(text or '')
+
+    def _report_pqr_status(self, text: str, color: str, retry: bool = False):
         """El recorder suele estar oculto en este punto (ver _on_rec_finished):
         si la ventana de resultados ya está abierta, es ahí donde el usuario
         realmente lo va a ver."""
         self._set_status(text, color)
         if self._results_win and self._results_win.isVisible():
             self._results_win.set_pqr_status(text, color)
+            self._results_win.set_pqr_retry_visible(retry)
 
     def _on_pqr_done(self, pqr_id: int):
         self._pqr_id = pqr_id
+        self._pqr_partial_id = None
         self._report_pqr_status(
             f'✓  PQR #{pqr_id} creado con el resumen, la transcripción y la grabación.', '#4ade80')
 
     def _on_pqr_fail(self, msg: str):
-        self._report_pqr_status(f'✗  No se pudo crear el PQR: {msg[:150]}', '#f38ba8')
+        partial = getattr(self._pqr_thread, 'created_pqr_id', None)
+        if partial:
+            # The PQR exists but the recording did not upload: remember its id
+            # so "Reintentar" only re-sends the attachment (no duplicate PQR).
+            self._pqr_partial_id = partial
+            text = (f'✗  El PQR #{partial} se creó pero no se pudo adjuntar la grabación '
+                    f'({msg[:120]}). La grabación sigue guardada en: {self._current_output}')
+        else:
+            text = (f'✗  No se pudo crear el PQR: {msg[:150]}. '
+                    f'La grabación sigue guardada en: {self._current_output}')
+        self._report_pqr_status(text, '#f38ba8', retry=True)
 
     def _on_sum_error(self, msg: str):
+        _log.error('Summary: error reported to UI: %s', msg)
         self._sum_text = f'Error al generar resumen:\n{msg}'
         self._sum_done = True
         if self._results_win and self._results_win.isVisible():
             self._results_win.update_summary(self._sum_text)
         else:
             self._check_open_results()
+        # Transcript is fine: create the PQR with it and the recording anyway.
+        self._create_pqr()
 
     def _check_open_results(self):
         """Open results window as soon as transcription is ready (don't wait for summary)."""
@@ -1149,6 +1263,7 @@ class RecorderWindow(QWidget):
             self._sum_text or 'Generando resumen…',
         )
         self._results_win.schedule_tasks_requested.connect(self._on_schedule_tasks_requested)
+        self._results_win.retry_pqr_requested.connect(self._create_pqr)
         self._results_win.show()
 
     def _open_log(self):

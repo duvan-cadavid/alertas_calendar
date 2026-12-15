@@ -142,6 +142,7 @@ class RecordingResultsWindow(QWidget):
     """Full-screen results window shown after a recording is complete."""
 
     schedule_tasks_requested = pyqtSignal(list)   # list[dict] confirmados por el asesor
+    retry_pqr_requested = pyqtSignal()            # el asesor pide reintentar el PQR
 
     def __init__(self, video_path: str, transcription: str, summary: str, parent=None):
         super().__init__(parent)
@@ -187,6 +188,11 @@ class RecordingResultsWindow(QWidget):
         self._pqr_status_lbl.setStyleSheet('color:#89b4fa;')
         self._pqr_status_lbl.setWordWrap(True)
         root.addWidget(self._pqr_status_lbl)
+
+        self._btn_retry_pqr = QPushButton('🔁  Reintentar crear el PQR')
+        self._btn_retry_pqr.clicked.connect(lambda: self.retry_pqr_requested.emit())
+        self._btn_retry_pqr.setVisible(False)   # aparece solo si el PQR falló
+        root.addWidget(self._btn_retry_pqr)
 
         root.addWidget(_sep())
 
@@ -331,6 +337,9 @@ class RecordingResultsWindow(QWidget):
     def mark_task_failed(self, index: int, msg: str):
         if 0 <= index < len(self._task_rows):
             self._task_rows[index].set_status(f'✗  {msg[:150]}', '#f38ba8')
+
+    def set_pqr_retry_visible(self, visible: bool):
+        self._btn_retry_pqr.setVisible(visible)
 
     def set_pqr_status(self, text: str, color: str = '#89b4fa'):
         """Called by RecorderWindow while it creates the PQR in the background."""
