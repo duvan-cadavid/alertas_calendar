@@ -1,4 +1,5 @@
 import logging
+import logging.handlers
 import os
 import sys
 import shutil
@@ -17,13 +18,48 @@ from core import system_audio
 
 # ── Recorder logger ────────────────────────────────────────────────────────────
 LOG_PATH = Path.home() / '.alertas_calendario' / 'recorder.log'
+LOG_MAX_BYTES = 20 * 1024 * 1024
+LOG_BACKUPS = 2   # recorder.log.1, recorder.log.2
+
+
+def log_files() -> List[Path]:
+    """Every existing recorder log file, oldest first (backups, then current)."""
+    files = [LOG_PATH.with_name(f'{LOG_PATH.name}.{i}') for i in range(LOG_BACKUPS, 0, -1)]
+    files.append(LOG_PATH)
+    return [p for p in files if p.exists() and p.stat().st_size > 0]
+
+
+def compact_ffmpeg_stderr(text: str) -> str:
+    """Drop FFmpeg's per-second progress lines, keeping a sample of them.
+
+    A 45-minute recording prints ~2,700 progress lines; logging them all made
+    recorder.log reach 70 MB. The sample keeps the speed/fps trend (what showed
+    that FFmpeg could not keep up in real time) at a tiny fraction of the size.
+    """
+    kept, progress = [], []
+    for line in text.splitlines():
+        if line.lstrip().startswith('frame=') or ('speed=' in line and 'time=' in line):
+            progress.append(line.strip())
+        else:
+            kept.append(line)
+    if progress:
+        step = max(1, len(progress) // 20)
+        sampled = progress[::step]
+        if progress[-1] not in sampled:
+            sampled.append(progress[-1])
+        kept.append(f'-- {len(progress)} FFmpeg progress lines, {len(sampled)} sampled --')
+        kept.extend(sampled)
+    return '\n'.join(kept)
 
 def _setup_logger() -> logging.Logger:
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger('recorder')
     if not logger.handlers:
         logger.setLevel(logging.DEBUG)
-        fh = logging.FileHandler(LOG_PATH, encoding='utf-8')
+        # Rotating, so a long-lived install never grows an unbounded file: the
+        # bug report attaches the current file and its backups (every line).
+        fh = logging.handlers.RotatingFileHandler(
+            LOG_PATH, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding='utf-8')
         fh.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
         logger.addHandler(fh)
     return logger
@@ -510,7 +546,7 @@ class _SegmentThread(QThread):
             _log.info('FFmpeg segment finished — rc=%d stopping=%s file_ok=%s',
                       rc, self._stopping,
                       os.path.exists(self._output) and os.path.getsize(self._output) > 0)
-            _log.info('FFmpeg stderr:\n%s', stderr_text)
+            _log.info('FFmpeg stderr:\n%s', compact_ffmpeg_stderr(stderr_text))
 
             # 0 = natural end, 255 = received 'q', negative = killed
             normal_exit = rc in (0, 255) or self._stopping

@@ -1006,6 +1006,17 @@ class RecorderWindow(QWidget):
         self._border.setGeometry(geo)
         self._indicator.raise_()   # keep the floating control above the border
 
+    def is_recording(self) -> bool:
+        """True while a recording is in progress (including paused/stopping)."""
+        return self._recorder.state != 'idle'
+
+    def focus_recording(self):
+        """Bring the floating recording controls to the front."""
+        if self._indicator:
+            self._indicator.show()
+            self._indicator.raise_()
+            self._indicator.activateWindow()
+
     def _on_indicator_pause(self):
         if self._recorder.state == 'recording':
             self._recorder.pause()

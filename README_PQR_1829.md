@@ -28,3 +28,29 @@ confirmar; se investigaron y reprodujeron hipótesis con dobles.
 - QA en Windows real (UI, dshow, FFmpeg 9.0.2, cabeza Logi USB): no posible aquí.
 - La causa del caso reportado no está confirmada; si reaparece, `recorder.log` ahora registra «stop() arrived before FFmpeg was spawned», «Segment error in state=…», «FFmpeg exited unexpectedly» y «_finish() called twice». Pedir el log completo de esa reunión.
 - Desincronización menor no tocada: el botón pausa del indicador alterna su estado antes de que el recorder responda (si está `pausing`/`stopping`, `resume()` se ignora).
+
+## Actualización: causa raíz confirmada con el log completo adjunto al PQR
+
+El `recorder.log` completo sí estaba adjunto al PQR (la descripción solo traía la cola). En él:
+
+- `10:00:28` — «Recording start» de la reunión real. **Nunca** aparece su «FFmpeg segment finished».
+- `10:44:42` — se vuelve a cargar la lista de pantallas (se construyó una ventana de grabación nueva).
+- `10:44:45` — segundo «Recording start»; termina a los 3 s con `rc=0 stopping=True` (74 KiB de video).
+
+Mientras se graba, `RecorderWindow` está **oculta** (`_on_rec_started` → `hide()`). `TrayApp.show_recorder()` solo
+comprobaba `isVisible()`, así que al pulsar «Grabar» creaba una `RecorderWindow` nueva con su propio `ScreenRecorder`
+y soltaba la referencia a la anterior: su botón ⏹ quedaba sin efecto y su FFmpeg seguía grabando en segundo plano
+(«continúa grabando», sin acta).
+
+Corrección: `show_recorder()` ahora detecta una grabación en curso (`RecorderWindow.is_recording()`) y solo trae al
+frente los controles flotantes (`focus_recording()`); también tolera un objeto Qt ya eliminado. Prueba:
+`tests/test_logs_and_tray.py`.
+
+## Logs en los reportes de problemas
+
+- El reporte adjunta **todos** los logs completos, un comentario por archivo: `recorder.log` (+ `.1`, `.2` rotados) y `crash.log`.
+  Un adjunto que falle no tumba el reporte ya creado.
+- La descripción trae ahora 20.000 caracteres de cola (antes 6.000 / 4.000).
+- `recorder.log` rota a 20 MB (2 respaldos) y las líneas de progreso de FFmpeg se muestrean al registrarlas: el log real
+  de una reunión de 21 min pasó de 68 MB a ~2 MB sin perder la tendencia `speed=`/`fps=`.
+- Se corrigió el `RuntimeError: DashboardWindow has been deleted` que se repetía en `crash.log` tras cada alerta.
