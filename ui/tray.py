@@ -31,6 +31,8 @@ class TrayApp:
         self._snooze_timer: QTimer | None = None
 
         self._update_url: str = ""
+        self._forced_update_dialog = None
+        self._pending_forced_version: str = ""
         self._update_checker: UpdateChecker | None = None
         self._downloader: InstallerDownloader | None = None
         self._update_action = None
@@ -432,6 +434,14 @@ class TrayApp:
         self._update_url = url
         self._update_action.setText(f"🔄  Instalar v{version}")
         self._update_action.setVisible(True)
+        # Only the installed Windows app can be forced: it is the one that has
+        # an installer to run (a missing .exe means the release is not ready).
+        if sys.platform == 'win32' and getattr(sys, 'frozen', False) and url.endswith('.exe'):
+            waiting = bool(self._pending_forced_version)
+            self._pending_forced_version = version
+            if not waiting:
+                self._enforce_update()
+            return
         self._tray.showMessage(
             f"Actualización disponible — v{version}",
             "Haz clic aquí para instalar ahora.",
@@ -439,12 +449,34 @@ class TrayApp:
             8_000,
         )
 
+    def _enforce_update(self) -> None:
+        if self._forced_update_dialog is not None:
+            return
+        if self._recorder_is_busy():
+            # Never interrupt a meeting: try again in a minute.
+            QTimer.singleShot(60_000, self._enforce_update)
+            return
+        from ui.forced_update import ForcedUpdateDialog
+        self._forced_update_dialog = ForcedUpdateDialog(
+            self._pending_forced_version, self._update_url)
+        self._forced_update_dialog.show()
+        self._forced_update_dialog.raise_()
+        self._forced_update_dialog.activateWindow()
+
+    def _recorder_is_busy(self) -> bool:
+        if self._recorder_window is None:
+            return False
+        try:
+            return self._recorder_window.is_busy()
+        except RuntimeError:   # the Qt object was already deleted
+            return False
+
     def _on_notification_clicked(self) -> None:
         if self._update_url:
             self._install_update()
 
     def _install_update(self) -> None:
-        if not self._update_url:
+        if self._forced_update_dialog is not None or not self._update_url:
             return
         if self._downloader and self._downloader.isRunning():
             return

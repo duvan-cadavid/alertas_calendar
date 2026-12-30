@@ -1010,6 +1010,14 @@ class RecorderWindow(QWidget):
         """True while a recording is in progress (including paused/stopping)."""
         return self._recorder.state != 'idle'
 
+    def is_busy(self) -> bool:
+        """True while closing the app would lose work from a meeting."""
+        if self.is_recording() or self._pqr_pending:
+            return True
+        workers = (self._transcriber, self._summarizer,
+                   self._pqr_thread, self._task_scheduler_thread)
+        return any(w is not None and w.isRunning() for w in workers)
+
     def focus_recording(self):
         """Bring the floating recording controls to the front."""
         if self._indicator:
