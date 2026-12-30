@@ -50,8 +50,8 @@ def _check_single_instance() -> None:
             os.kill(pid, 0)  # lanza excepción si el proceso no existe
             print(f"Ya hay una instancia corriendo (PID {pid}). Saliendo.")
             sys.exit(0)
-        except (ProcessLookupError, OSError):
-            pass  # PID obsoleto — continuar
+        except (ValueError, OSError):
+            pass  # PID obsoleto o archivo corrupto — continuar
 
 
 def _write_pid() -> None:
